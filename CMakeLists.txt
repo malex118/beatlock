@@ -44,3 +44,32 @@ if(WIN32)
     set_target_properties(BeatLock PROPERTIES PREFIX "" OUTPUT_NAME "BeatLock")
   endif()
 endif()
+
+# ---- Ableton Link: tes bridge (semua OS) + BeatLockLink.exe (Windows) ----------------------
+# Butuh Link SDK:  git clone --recursive https://github.com/Ableton/link
+#   cmake -B build -DBEATLOCK_LINK_DIR=C:/path/ke/link
+# Catatan lisensi: Link SDK berlisensi GPL v2+ (atau lisensi komersial dari Ableton).
+set(BEATLOCK_LINK_DIR "" CACHE PATH "Folder root Ableton Link SDK (berisi AbletonLinkConfig.cmake)")
+if(BEATLOCK_LINK_DIR)
+  include(${BEATLOCK_LINK_DIR}/AbletonLinkConfig.cmake)
+
+  add_executable(test_link tests/test_link.cpp)
+  target_include_directories(test_link PRIVATE src)
+  target_link_libraries(test_link PRIVATE Ableton::Link)
+  link_pin_win32_winnt(test_link)
+  if(WIN32)
+    target_link_libraries(test_link PRIVATE ws2_32 iphlpapi winmm)
+    target_compile_definitions(test_link PRIVATE NOMINMAX)
+  endif()
+  add_test(NAME link COMMAND test_link)
+
+  if(WIN32)
+    add_executable(BeatLockLink src/BeatLockLink.cpp)
+    target_include_directories(BeatLockLink PRIVATE src)
+    target_link_libraries(BeatLockLink PRIVATE Ableton::Link ws2_32 iphlpapi winmm ole32)
+    target_compile_definitions(BeatLockLink PRIVATE NOMINMAX _USE_MATH_DEFINES)
+    link_pin_win32_winnt(BeatLockLink)
+    # Runtime statis: EXE jalan tanpa Visual C++ Redistributable.
+    set_property(TARGET BeatLockLink PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded")
+  endif()
+endif()

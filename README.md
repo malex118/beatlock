@@ -94,3 +94,36 @@ Latensi capture WASAPI tidak dikompensasi; kalau kedipan terasa terlambat, geser
 - Hanya 4/4 yang diuji. Meter lain (3/4, 6/8) belum diverifikasi.
 - Deteksi downbeat bergantung pada kick/bass yang lebih kuat di beat 1. Lagu tanpa pola itu bisa salah; pakai **Resync Bar**.
 - Ambigu oktaf (mis. 87 vs 174) tidak bisa diselesaikan otomatis; pakai Half/Double.
+
+## BeatLockLink.exe (Ableton Link)
+
+Aplikasi konsol Windows terpisah. Mendengarkan audio (audio sistem atau input), memakai engine
+yang sama, lalu mengirim tempo, dan bila diminta fase bar, ke sesi **Ableton Link**. Resolume
+yang Link-nya aktif ikut tempo itu. Tidak perlu OSC, tidak ada tebakan skala nilai.
+
+```
+BeatLockLink.exe                 tempo saja, audio sistem
+BeatLockLink.exe --phase         tempo + downbeat audio = beat 1 di Link
+BeatLockLink.exe --input         pakai mic / line in
+BeatLockLink.exe --offset 40     majukan Link 40 ms (kompensasi latensi)
+```
+
+Tombol: Q keluar, T tap, R resync bar, A auto, H half, D double, P phase on/off,
+I ganti input/loopback, + dan - beat per bar.
+
+Di Resolume aktifkan Ableton Link di panel tempo. Windows Firewall akan bertanya saat pertama
+dijalankan; izinkan jaringan privat supaya Link bisa menemukan peer.
+
+`--phase` memakai `forceBeatAtTime`, yang memindahkan grid beat untuk semua peer di sesi. Itu
+hanya dilakukan sekali saat terkunci, saat R, dan bila melenceng lebih dari 0.12 beat selama
+2 detik. Jangan nyalakan bila ada perangkat Link lain yang sudah punya grid sendiri.
+
+Build: `git clone --recursive https://github.com/Ableton/link`, lalu
+`cmake -S . -B build -DBEATLOCK_LINK_DIR=C:/path/ke/link` dan build target `BeatLockLink`.
+Workflow GitHub Actions sudah melakukannya dan mengunggah artifact `BeatLockLink-exe`.
+
+Status: logika `LinkBridge.h` diuji dengan Link asli (tests/test_link.cpp). `BeatLockLink.cpp`
+(audio WASAPI dan konsol) belum pernah dijalankan di Windows.
+
+Lisensi: Ableton Link SDK berlisensi GPL v2+ (atau lisensi komersial dari Ableton). EXE yang
+dibagikan ke orang lain harus mematuhi syarat itu.
