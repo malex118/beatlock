@@ -36,6 +36,11 @@ if(WIN32)
       ${FFGL_SDK_DIR}/source/lib/ffglex)
     target_compile_definitions(BeatLock PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN _USE_MATH_DEFINES)
     target_link_libraries(BeatLock PRIVATE opengl32 ws2_32 ole32)
+    # GLEW statis dari FFGL SDK di-link dengan runtime /MT (LIBCMT), sedangkan plugin memakai
+    # /MD. Tanpa ini muncul LNK4098. Aman: runtime yang dipakai tetap /MD.
+    if(MSVC)
+      target_link_options(BeatLock PRIVATE /NODEFAULTLIB:LIBCMT)
+    endif()
     set_target_properties(BeatLock PROPERTIES PREFIX "" OUTPUT_NAME "BeatLock")
   endif()
 endif()

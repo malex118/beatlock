@@ -1,6 +1,7 @@
 // BeatLockPlugin.cpp - sumber FFGL 2 untuk Resolume (Windows).
 // Mendengarkan audio sistem, mencari BPM + downbeat, menampilkan beat (tepi layar, 4 kotak
 // beat, pembacaan BPM) dan secara opsional mengirim tempo / resync ke Resolume lewat OSC.
+
 // Header Windows harus masuk lebih dulu dan tanpa NOUSER / WIN32_LEAN_AND_MEAN,
 // kalau tidak ocidl.h gagal dengan "identifier 'MSG'".
 #ifdef WIN32_LEAN_AND_MEAN
@@ -17,6 +18,7 @@
 #include <windows.h>
 #include <mmdeviceapi.h>
 #include <audioclient.h>
+
 #include <FFGLSDK.h>
 
 #include <atomic>
@@ -285,7 +287,7 @@ void BeatLockPlugin::stopCapture() {
     engine_.reset();
 }
 
-FFResult BeatLockPlugin::InitGL( const FFGLViewportStruct* ) {
+FFResult BeatLockPlugin::InitGL( const FFGLViewportStruct* vp ) {
     if( !shader_.Compile( kVertex, kFragment ) ) {
         DeInitGL();
         return FF_FAIL;
@@ -298,7 +300,8 @@ FFResult BeatLockPlugin::InitGL( const FFGLViewportStruct* ) {
     const char* port = std::getenv( "BEATLOCK_OSC_PORT" );
     oscOpen_ = osc_.open( host ? host : "127.0.0.1", port ? std::atoi( port ) : 7000 );
     startCapture();
-    return CFFGLPlugin::InitGL( nullptr );
+    // Jangan pernah kirim nullptr: implementasi dasar SDK mendereferensi vp (currentViewport = *vp).
+    return CFFGLPlugin::InitGL( vp );
 }
 
 FFResult BeatLockPlugin::DeInitGL() {
