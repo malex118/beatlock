@@ -19,9 +19,36 @@ jobs:
           cmake --build build-test --config Release --target test_engine
           build-test/Release/test_engine.exe
 
-      - name: Build plugin (x64)
+      - name: Siapkan GLEW
+        shell: pwsh
         run: |
-          cmake -S . -B build -A x64 -DFFGL_SDK_DIR="${{ github.workspace }}/ffgl-sdk"
+          Write-Host "Isi folder deps:"
+          Get-ChildItem -Recurse ffgl-sdk/deps -Depth 3 | ForEach-Object { $_.FullName }
+          $inc = $null; $lib = $null
+          $h = Get-ChildItem -Recurse ffgl-sdk/deps -Filter glew.h -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ($h) {
+            $inc = $h.Directory.Parent.FullName
+            $l = Get-ChildItem -Recurse ffgl-sdk/deps -Filter "glew32s.lib" -ErrorAction SilentlyContinue | Where-Object { $_.FullName -match 'x64|x86_64' } | Select-Object -First 1
+            if ($l) { $lib = $l.FullName }
+          }
+          if (-not $inc -or -not $lib) {
+            Write-Host "GLEW dari deps tidak lengkap, memakai vcpkg"
+            $root = $env:VCPKG_INSTALLATION_ROOT
+            & "$root\vcpkg.exe" install glew:x64-windows-static-md
+            $inc = "$root\installed\x64-windows-static-md\include"
+            $lib = (Get-ChildItem "$root\installed\x64-windows-static-md\lib" -Filter "*glew*.lib" | Select-Object -First 1).FullName
+          }
+          Write-Host "GLEW include: $inc"
+          Write-Host "GLEW lib: $lib"
+          "GLEW_INC=$inc" | Out-File -Append -FilePath $env:GITHUB_ENV -Encoding utf8
+          "GLEW_LIB=$lib" | Out-File -Append -FilePath $env:GITHUB_ENV -Encoding utf8
+
+      - name: Build plugin (x64)
+        shell: pwsh
+        run: |
+          $env:CXXFLAGS = "/I$env:GLEW_INC /DGLEW_STATIC"
+          $env:LDFLAGS = "$env:GLEW_LIB"
+          cmake -S . -B build -A x64 "-DFFGL_SDK_DIR=$env:GITHUB_WORKSPACE/ffgl-sdk"
           cmake --build build --config Release --target BeatLock
 
       - uses: actions/upload-artifact@v4
