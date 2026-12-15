@@ -1,0 +1,30 @@
+name: Build BeatLock.dll
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Ambil FFGL SDK
+        run: git clone --depth 1 https://github.com/resolume/ffgl ffgl-sdk
+
+      - name: Tes engine
+        run: |
+          cmake -S . -B build-test
+          cmake --build build-test --config Release --target test_engine
+          build-test/Release/test_engine.exe
+
+      - name: Build plugin (x64)
+        run: |
+          cmake -S . -B build -A x64 -DFFGL_SDK_DIR="${{ github.workspace }}/ffgl-sdk"
+          cmake --build build --config Release --target BeatLock
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: BeatLock-dll
+          path: build/Release/BeatLock.dll
