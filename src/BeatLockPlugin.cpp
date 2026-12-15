@@ -1,6 +1,22 @@
 // BeatLockPlugin.cpp - sumber FFGL 2 untuk Resolume (Windows).
 // Mendengarkan audio sistem, mencari BPM + downbeat, menampilkan beat (tepi layar, 4 kotak
 // beat, pembacaan BPM) dan secara opsional mengirim tempo / resync ke Resolume lewat OSC.
+// Header Windows harus masuk lebih dulu dan tanpa NOUSER / WIN32_LEAN_AND_MEAN,
+// kalau tidak ocidl.h gagal dengan "identifier 'MSG'".
+#ifdef WIN32_LEAN_AND_MEAN
+#undef WIN32_LEAN_AND_MEAN
+#endif
+#ifdef NOUSER
+#undef NOUSER
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+#include <mmdeviceapi.h>
+#include <audioclient.h>
 #include <FFGLSDK.h>
 
 #include <atomic>
