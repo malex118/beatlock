@@ -55,3 +55,21 @@ jobs:
         with:
           name: BeatLock-dll
           path: build/Release/BeatLock.dll
+
+      - name: Ambil Ableton Link SDK
+        run: git clone --depth 1 --recursive --shallow-submodules https://github.com/Ableton/link link-sdk
+
+      - name: Build BeatLockLink.exe
+        shell: pwsh
+        run: |
+          cmake -S . -B build-link -A x64 "-DBEATLOCK_LINK_DIR=$env:GITHUB_WORKSPACE/link-sdk"
+          cmake --build build-link --config Release --target test_link BeatLockLink
+
+      - name: Tes bridge Link
+        continue-on-error: true
+        run: build-link/Release/test_link.exe
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: BeatLockLink-exe
+          path: build-link/Release/BeatLockLink.exe
