@@ -55,7 +55,7 @@ cmake -S . -B build && cmake --build build && ctest --test-dir build
 | Half / Double | Kunci oktaf bila lagu terbaca dua kali lebih cepat atau lambat dari rasanya |
 | Beats per Bar | 2 sampai 8 (default 4) |
 | Use Input Device | Aktif: mic / line in. Mati: audio sistem (loopback) |
-| Send Tempo | Kirim BPM ke Resolume lewat OSC (default mati) |
+| Send Tempo | Kirim BPM ke Resolume lewat OSC (default aktif) |
 | Send Bar Sync | Kirim resync ke Resolume tiap downbeat (default mati) |
 
 Tampilan: tepi layar berkedip tiap beat (downbeat lebih terang). Tepi meredup saat deteksi
@@ -65,7 +65,7 @@ belum yakin. Kotak di bawah menunjukkan beat ke berapa dalam bar. Angka di atas 
 ## Menghubungkan ke Resolume (OSC)
 
 1. Resolume: Preferences > OSC, aktifkan OSC Input. Port default 7000.
-2. Aktifkan **Send Tempo** di plugin.
+2. **Send Tempo** sudah aktif secara default.
 3. Host dan port bisa diubah lewat variabel lingkungan `BEATLOCK_OSC_HOST` dan `BEATLOCK_OSC_PORT`.
 
 **Verifikasi sebelum tampil:** alamat OSC (`/composition/tempocontroller/tempo`, `.../resync`) dan

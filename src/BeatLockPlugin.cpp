@@ -242,6 +242,7 @@ BeatLockPlugin::BeatLockPlugin() {
     v_[P_RED] = 0.10f; v_[P_GREEN] = 0.80f; v_[P_BLUE] = 1.00f;
     v_[P_EDGE] = 0.35f;
     v_[P_BEATS] = 2.0f / 6.0f;  // 4 beat per bar
+    v_[P_SEND_TEMPO] = 1.0f;    // tempo Resolume mengikuti audio secara default
 
     SetParamInfof( P_RED, "Red", FF_TYPE_RED );
     SetParamInfof( P_GREEN, "Green", FF_TYPE_GREEN );
