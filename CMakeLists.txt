@@ -64,9 +64,9 @@ if(BEATLOCK_LINK_DIR)
   add_test(NAME link COMMAND test_link)
 
   if(WIN32)
-    add_executable(BeatLockLink src/BeatLockLink.cpp)
+    add_executable(BeatLockLink WIN32 src/BeatLockLink.cpp)
     target_include_directories(BeatLockLink PRIVATE src)
-    target_link_libraries(BeatLockLink PRIVATE Ableton::Link ws2_32 iphlpapi winmm ole32)
+    target_link_libraries(BeatLockLink PRIVATE Ableton::Link ws2_32 iphlpapi winmm ole32 gdiplus user32 gdi32)
     target_compile_definitions(BeatLockLink PRIVATE NOMINMAX _USE_MATH_DEFINES)
     link_pin_win32_winnt(BeatLockLink)
     # Runtime statis: EXE jalan tanpa Visual C++ Redistributable.

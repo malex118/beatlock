@@ -97,9 +97,10 @@ Latensi capture WASAPI tidak dikompensasi; kalau kedipan terasa terlambat, geser
 
 ## BeatLockLink.exe (Ableton Link)
 
-Aplikasi konsol Windows terpisah. Mendengarkan audio (audio sistem atau input), memakai engine
-yang sama, lalu mengirim tempo, dan bila diminta fase bar, ke sesi **Ableton Link**. Resolume
-yang Link-nya aktif ikut tempo itu. Tidak perlu OSC, tidak ada tebakan skala nilai.
+Aplikasi Windows dengan jendela kecil gaya panel tempo: angka BPM tujuh segmen, kotak beat
+(titik yang menyala = beat ke berapa dalam bar), dan tombol **HALF / TAP / DOUBLE**. Mendengarkan
+audio (audio sistem atau input), memakai engine yang sama, lalu mengirim tempo, dan bila diminta
+fase bar, ke sesi **Ableton Link**. Resolume yang Link-nya aktif ikut tempo itu. Tidak perlu OSC.
 
 ```
 BeatLockLink.exe                 tempo saja, audio sistem
@@ -108,8 +109,13 @@ BeatLockLink.exe --input         pakai mic / line in
 BeatLockLink.exe --offset 40     majukan Link 40 ms (kompensasi latensi)
 ```
 
-Tombol: Q keluar, T tap, R resync bar, A auto, H half, D double, P phase on/off,
+Mouse: klik HALF / TAP / DOUBLE. Klik kanan membuka menu (Resync bar, Auto, Sinkron fase,
+Mic / line in, Beat per bar, Selalu di atas, Keluar).
+Keyboard: T atau Spasi tap, H half, D double, A auto, R resync bar, P phase on/off,
 I ganti input/loopback, + dan - beat per bar.
+
+Baris status redup di atas angka (SYS/MIC, jumlah peer Link, PHASE) bisa dimatikan lewat
+`kShowStatus` di `BeatLockLink.cpp`.
 
 Di Resolume aktifkan Ableton Link di panel tempo. Windows Firewall akan bertanya saat pertama
 dijalankan; izinkan jaringan privat supaya Link bisa menemukan peer.
@@ -123,7 +129,7 @@ Build: `git clone --recursive https://github.com/Ableton/link`, lalu
 Workflow GitHub Actions sudah melakukannya dan mengunggah artifact `BeatLockLink-exe`.
 
 Status: logika `LinkBridge.h` diuji dengan Link asli (tests/test_link.cpp). `BeatLockLink.cpp`
-(audio WASAPI dan konsol) belum pernah dijalankan di Windows.
+(audio WASAPI dan jendela GDI+) belum pernah dikompilasi atau dijalankan di Windows.
 
 Lisensi: Ableton Link SDK berlisensi GPL v2+ (atau lisensi komersial dari Ableton). EXE yang
 dibagikan ke orang lain harus mematuhi syarat itu.
