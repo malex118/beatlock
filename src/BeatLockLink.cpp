@@ -198,6 +198,8 @@ enum Cmd : int {
     C_BEATS_BASE = 100, C_COLOR_BASE = 200
 };
 
+constexpr float kMiniSize = 200.f;  // sisi jendela utama (piksel logis, sebelum skala DPI)
+
 const char* kColorNames[sui::kNumColors] = { "Cyan", "Magenta", "Hijau", "Oranye", "Merah", "Putih" };
 
 // Terapkan pengaturan yang berubah (old = nilai sebelumnya) ke mesin, Link, dan jendela.
@@ -433,10 +435,10 @@ void showMenu(HWND hwnd, int x, int y) {
 }
 
 void updateTitle(HWND hwnd) {
-    char t[200];
-    std::snprintf(t, sizeof t, "BeatLock Link - %zu peer - %s%s%s", g.bridge->peers(),
-                  g.set.sourceKind == 1 ? "input" : "loopback", g.set.syncPhase ? " - phase" : "",
-                  g.set.linkEnabled ? "" : " - Link mati");
+    // Judul pendek karena jendelanya mini.
+    char t[64];
+    if (g.set.linkEnabled) std::snprintf(t, sizeof t, "BeatLock - Link %zu", g.bridge->peers());
+    else std::snprintf(t, sizeof t, "BeatLock - Link mati");
     SetWindowTextA(hwnd, t);
 }
 
@@ -641,10 +643,12 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int nShow) {
     sw.lpszClassName = "BeatLockSettingsWnd";
     RegisterClassA(&sw);
 
-    const int sz = int(360.f * g.scale + 0.5f);
+    // Jendela mini berukuran tetap (tidak bisa diubah ukurannya), sekecil jendela Pulse.
+    const int sz = int(kMiniSize * g.scale + 0.5f);
+    const DWORD mainStyle = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
     RECT r = { 0, 0, sz, sz };
-    AdjustWindowRect(&r, WS_OVERLAPPEDWINDOW, FALSE);
-    g.mainWnd = CreateWindowA("BeatLockLinkWnd", "BeatLock Link", WS_OVERLAPPEDWINDOW, CW_USEDEFAULT,
+    AdjustWindowRect(&r, mainStyle, FALSE);
+    g.mainWnd = CreateWindowA("BeatLockLinkWnd", "BeatLock", mainStyle, CW_USEDEFAULT,
                               CW_USEDEFAULT, r.right - r.left, r.bottom - r.top, nullptr, nullptr, hInst, nullptr);
     if (!g.mainWnd) return 1;
 

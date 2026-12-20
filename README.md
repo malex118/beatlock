@@ -109,6 +109,10 @@ BeatLockLink.exe --offset 40     majukan Link 40 ms (kompensasi latensi)
 BeatLockLink.exe --color FF3DCB  warna tepian (default cyan); --noedge mematikannya
 ```
 
+Jendela utama berukuran mini tetap (200 x 200, mengikuti skala layar Windows) dan tidak bisa
+diubah ukurannya. Judul jendela menampilkan jumlah peer Link; sumber audio dan detail lain ada
+di Pengaturan.
+
 ### Pengaturan
 
 Klik kanan lalu **Pengaturan...** (atau tekan **S**). Halamannya:

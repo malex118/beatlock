@@ -59,6 +59,9 @@ int main(int argc, char** argv) {
     Model f4 = a; f4.edgeOn = false;
     render(dir, "edgeoff", f4, 360, 360);
 
+    Model mini = a; mini.beatInBar = 1; mini.beatPhase = 0.2;
+    render(dir, "mini", mini, 200, 200);
+
     Model e = a; e.bpm = 99.9;
     render(dir, "999", e, 720, 720);
 

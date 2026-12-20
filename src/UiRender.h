@@ -250,7 +250,7 @@ inline void draw(Canvas& cv, const Model& m, float w, float h) {
             if (i > 0) t.rect(x - 1.5f, kBtnY0, 3.f, kBtnY1 - kBtnY0, 0x383838);
             Color tc = (i == HitTap) ? 0xF2F2F2 : (on ? 0xFFFFFF : 0x9E9E9E);
             cv.text(labels[i], t.L.X(x), t.L.Y(kBtnY0), t.L.L(bw), t.L.L(kBtnY1 - kBtnY0),
-                    t.L.L(38.f), tc, i == HitTap);
+                    std::max(10.f, t.L.L(38.f)), tc, i == HitTap);  // tetap terbaca di jendela mini
         }
     }
 }
