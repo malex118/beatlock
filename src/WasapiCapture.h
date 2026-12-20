@@ -13,6 +13,7 @@
 #include <audioclient.h>
 #include <mmdeviceapi.h>
 #include <functional>
+#include <string>
 #include <thread>
 #include <atomic>
 #include <vector>
@@ -30,9 +31,14 @@ public:
 
     // loopback=true: apa pun yang diputar komputer. false: input default (mic / line in).
     void start(bool loopback, FormatCb onFormat, AudioCb onAudio) {
+        start(loopback, std::wstring(), onFormat, onAudio);
+    }
+    // deviceId kosong = perangkat default. Bila diisi: ID endpoint (lihat AudioDevices.h);
+    // untuk loopback itu perangkat output yang didengarkan.
+    void start(bool loopback, std::wstring deviceId, FormatCb onFormat, AudioCb onAudio) {
         stop();
         running_ = true;
-        thread_ = std::thread([=] { run(loopback, onFormat, onAudio); });
+        thread_ = std::thread([=] { run(loopback, deviceId, onFormat, onAudio); });
     }
     void stop() {
         running_ = false;
@@ -43,7 +49,7 @@ public:
 private:
     template <class T> static void safeRelease(T*& p) { if (p) { p->Release(); p = nullptr; } }
 
-    void run(bool loopback, FormatCb onFormat, AudioCb onAudio) {
+    void run(bool loopback, const std::wstring& deviceId, FormatCb onFormat, AudioCb onAudio) {
         ok_ = false;
         HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         bool coInit = SUCCEEDED(hr);
@@ -57,7 +63,13 @@ private:
         do {
             if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
                                         __uuidof(IMMDeviceEnumerator), (void**)&en))) break;
-            if (FAILED(en->GetDefaultAudioEndpoint(loopback ? eRender : eCapture, eConsole, &dev))) break;
+            if (deviceId.empty()) {
+                if (FAILED(en->GetDefaultAudioEndpoint(loopback ? eRender : eCapture, eConsole, &dev))) break;
+            } else {
+                // perangkat yang dipilih hilang: jatuh kembali ke default
+                if (FAILED(en->GetDevice(deviceId.c_str(), &dev)) &&
+                    FAILED(en->GetDefaultAudioEndpoint(loopback ? eRender : eCapture, eConsole, &dev))) break;
+            }
             if (FAILED(dev->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, (void**)&client))) break;
             if (FAILED(client->GetMixFormat(&fmt))) break;
 

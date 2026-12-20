@@ -32,6 +32,15 @@ public:
 
     Config& config() { return cfg_; }
 
+    void setEnabled(bool on) {
+        if (on == enabled_) return;
+        enabled_ = on;
+        link_.enable(on);
+        aligned_ = false;
+        haveTempo_ = false;
+    }
+    bool enabled() const { return enabled_; }
+
     // Paksa penyelarasan fase pada update berikutnya (mis. setelah tombol Resync).
     void requestPhaseAlign() { forceNext_ = true; }
 
@@ -49,7 +58,7 @@ public:
         using namespace std::chrono;
         const microseconds now = link_.clock().micros();
 
-        if (!s.locked || s.bpm < 20.0) {
+        if (!enabled_ || !s.locked || s.bpm < 20.0) {
             aligned_ = false;
             haveTempo_ = false;
             return;
@@ -116,6 +125,7 @@ private:
     }
 
     ableton::Link link_;
+    bool   enabled_ = true;
     Config cfg_;
     bool   haveTempo_ = false;
     double sentBpm_ = 0.0;

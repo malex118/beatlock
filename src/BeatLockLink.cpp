@@ -1,17 +1,19 @@
-// BeatLockLink.cpp - aplikasi Windows (GUI): dengar audio, cari BPM dan downbeat, kirim ke
-// sesi Ableton Link. Tampilan: panel tempo gaya LCD tujuh segmen dengan tombol HALF / TAP / DOUBLE.
+// BeatLockLink.cpp - aplikasi jendela Windows: dengar audio, cari BPM dan downbeat, kirim ke
+// sesi Ableton Link. Resolume (Link aktif) mengikuti tempo, dan bila "Sinkron fase" aktif,
+// juga posisi bar.
 //
-// Pemakaian:  BeatLockLink.exe [--input] [--phase] [--beats N] [--quantum N] [--offset MS]
-//   --input     pakai mic / line in (default: audio sistem / loopback)
-//   --phase     paksa fase bar Link mengikuti downbeat audio (default: hanya tempo)
-//   --beats N   beat per bar, 2..8 (default 4)
-//   --quantum N quantum Link (default: sama dengan beat per bar)
-//   --offset MS kompensasi latensi, positif = Link dimajukan (default 0)
+// Jendela utama: layar BPM, titik beat, tombol HALF / TAP / DOUBLE, bingkai berwarna yang
+// menyala bergantian mengikuti beat. Klik kanan atau tombol S membuka Pengaturan (sumber
+// audio, gain, Link, tampilan). Pengaturan tersimpan di %APPDATA%\BeatLock\settings.ini.
 //
-// Mouse : klik HALF / TAP / DOUBLE | klik kanan = menu (Resync, Auto, Phase, Input, Beat per bar ...)
-// Tombol: T atau Spasi tap | H half | D double | A auto | R resync bar | P phase on/off |
-//         I input/loopback | + / - beat per bar
+// Opsi baris perintah (menimpa pengaturan tersimpan untuk sesi ini):
+//   --input  --phase  --beats N  --quantum N  --offset MS  --color HEX  --noedge
+//
+// Tombol: T tap | R resync | A auto | H half | D double | P phase | I input/loopback |
+//         S pengaturan | + / - beat per bar
 
+// Header Windows harus masuk lebih dulu (winsock2 sebelum windows.h) dan tanpa
+// WIN32_LEAN_AND_MEAN / NOUSER.
 #ifdef WIN32_LEAN_AND_MEAN
 #undef WIN32_LEAN_AND_MEAN
 #endif
@@ -24,11 +26,12 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#include <windowsx.h>
 #include <mmdeviceapi.h>
 #include <audioclient.h>
 
 #include <algorithm>
-using std::min;  // gdiplus.h memakai min/max, sedangkan NOMINMAX mematikan makronya
+using std::min;
 using std::max;
 #include <gdiplus.h>
 
@@ -40,316 +43,439 @@ using std::max;
 #include <memory>
 #include <mutex>
 #include <string>
+#include <vector>
 
+#include "AudioDevices.h"
 #include "BeatEngine.h"
 #include "LinkBridge.h"
+#include "Settings.h"
+#include "SettingsUi.h"
+#include "UiRender.h"
 #include "WasapiCapture.h"
 
-#pragma comment(lib, "gdiplus.lib")
-#pragma comment(lib, "user32.lib")
-#pragma comment(lib, "gdi32.lib")
-
-namespace gp = Gdiplus;
 using namespace pulse;
 
 namespace {
 
-// Tampilkan baris status redup di atas angka (SYS/MIC, jumlah peer Link, PHASE).
-// Ubah ke false bila ingin tampilan persis polos.
-constexpr bool kShowStatus = true;
+// ---- canvas GDI+ -------------------------------------------------------------------------
+Gdiplus::Color gc(ui::Color c) {
+    return Gdiplus::Color(255, BYTE((c >> 16) & 255), BYTE((c >> 8) & 255), BYTE(c & 255));
+}
 
-constexpr float kDesign = 354.f;  // ukuran desain (piksel) sebelum skala DPI
-constexpr UINT_PTR kTimerId = 1;
+class GdiCanvas : public ui::Canvas {
+public:
+    explicit GdiCanvas(Gdiplus::Graphics& g) : g_(g) {
+        g_.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+        g_.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHalf);
+        g_.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAliasGridFit);
+    }
+    void fillPoly(const ui::Pt* p, int n, ui::Color c) override {
+        Gdiplus::SolidBrush b(gc(c));
+        std::vector<Gdiplus::PointF> v(static_cast<size_t>(n));
+        for (int i = 0; i < n; ++i) v[size_t(i)] = Gdiplus::PointF(p[i].x, p[i].y);
+        g_.FillPolygon(&b, v.data(), n);
+    }
+    void fillCircle(float cx, float cy, float r, ui::Color c) override {
+        Gdiplus::SolidBrush b(gc(c));
+        g_.FillEllipse(&b, cx - r, cy - r, 2 * r, 2 * r);
+    }
+    void textAligned(const char* s, float x, float y, float w, float h, float px, ui::Color c, bool bold,
+                     int align) override {
+        Gdiplus::FontFamily ff(L"Segoe UI");
+        Gdiplus::Font font(&ff, px, bold ? Gdiplus::FontStyleBold : Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
+        Gdiplus::StringFormat sf(Gdiplus::StringFormatFlagsNoWrap);
+        sf.SetAlignment(align == 0 ? Gdiplus::StringAlignmentNear
+                                   : (align == 2 ? Gdiplus::StringAlignmentFar : Gdiplus::StringAlignmentCenter));
+        sf.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+        Gdiplus::SolidBrush b(gc(c));
+        std::wstring ws = widenAscii(s);
+        g_.DrawString(ws.c_str(), -1, &font, Gdiplus::RectF(x, y, w, h), &sf, &b);
+    }
 
-// ---------------------------------------------------------------- audio + engine
+private:
+    // Teks UI berupa UTF-8 (nama perangkat bisa berisi karakter non-ASCII).
+    static std::wstring widenAscii(const char* s) {
+        int n = MultiByteToWideChar(CP_UTF8, 0, s, -1, nullptr, 0);
+        if (n <= 1) return std::wstring();
+        std::wstring w(static_cast<size_t>(n - 1), L'\0');
+        MultiByteToWideChar(CP_UTF8, 0, s, -1, &w[0], n);
+        return w;
+    }
+    Gdiplus::Graphics& g_;
+};
+
+std::wstring widen(const std::string& s) {
+    if (s.empty()) return std::wstring();
+    int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, nullptr, 0);
+    if (n <= 1) return std::wstring();
+    std::wstring w(static_cast<size_t>(n - 1), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, &w[0], n);
+    return w;
+}
+
+std::string narrow(const std::wstring& w) {
+    if (w.empty()) return std::string();
+    int n = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), -1, nullptr, 0, nullptr, nullptr);
+    if (n <= 1) return std::string();
+    std::string s(static_cast<size_t>(n - 1), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w.c_str(), -1, &s[0], n, nullptr, nullptr);
+    return s;
+}
+
+std::string settingsPath() {
+    const char* ap = std::getenv("APPDATA");
+    std::string dir = ap ? std::string(ap) + "\\BeatLock" : std::string(".");
+    CreateDirectoryA(dir.c_str(), nullptr);
+    return dir + "\\settings.ini";
+}
+
+// ---- aplikasi ----------------------------------------------------------------------------
 struct App {
     WasapiCapture capture;
     std::mutex mx;
     std::shared_ptr<BeatEngine> engine;
-    bool   useInput = false;
-    int    beats = 4;
+    std::unique_ptr<LinkBridge> bridge;
+    Settings set;
+    std::unique_ptr<sui::SettingsUi> settingsUi;
     double octave = 1.0;
+    float  scale = 1.f;
+    HWND   mainWnd = nullptr, setWnd = nullptr;
+
+    std::atomic<float> gainLin{ 1.f };
+    std::atomic<float> levelPeak{ 0.f };
+
+    // UI utama
+    int   hover = ui::HitNone, pressed = ui::HitNone;
+    ULONGLONG tapAt = 0, lastTitle = 0;
+    bool  tracking = false;
+    BeatState state;
 
     std::shared_ptr<BeatEngine> get() {
         std::lock_guard<std::mutex> lk(mx);
         return engine;
     }
 
-    void start() {
+    void startCapture() {
         capture.start(
-            useInput,
+            set.sourceKind == 0, widen(set.deviceId),
             [this](double rate) {
                 auto e = std::make_shared<BeatEngine>(rate);
-                e->setBeatsPerBar(beats);
+                e->setBeatsPerBar(set.beats);
                 e->setOctave(octave);
                 std::lock_guard<std::mutex> lk(mx);
                 engine = e;
             },
             [this](const float* mono, size_t n) {
                 auto e = get();
-                if (e) e->process(mono, n);
+                if (!e) return;
+                thread_local std::vector<float> tmp;
+                tmp.assign(mono, mono + n);
+                const float gn = gainLin.load();
+                float pk = 0.f;
+                for (float& v : tmp) {
+                    v *= gn;
+                    float a = std::fabs(v);
+                    if (a > pk) pk = a;
+                }
+                float db = 20.f * std::log10(pk + 1e-9f);
+                float fr = std::max(0.f, std::min(1.f, (db + 60.f) / 60.f));
+                float cur = levelPeak.load();
+                while (fr > cur && !levelPeak.compare_exchange_weak(cur, fr)) {}
+                e->process(tmp.data(), n);
             });
     }
-    void stop() {
+    void stopCapture() {
         capture.stop();
         std::lock_guard<std::mutex> lk(mx);
         engine.reset();
     }
 };
 
-App*        g_app = nullptr;
-LinkBridge* g_bridge = nullptr;
-float       g_scale = 1.f;
-int         g_hover = -1;    // tombol di bawah kursor (0 HALF, 1 TAP, 2 DOUBLE)
-int         g_pressed = -1;
-DWORD       g_tapFlashAt = 0;
-bool        g_tracking = false;
+App g;
 
-// ---------------------------------------------------------------- aksi
-void actTap()    { if (auto e = g_app->get()) e->tap(); g_tapFlashAt = GetTickCount(); }
-void actHalf()   { g_app->octave = g_app->octave == 0.5 ? 1.0 : 0.5; if (auto e = g_app->get()) e->setOctave(g_app->octave); }
-void actDouble() { g_app->octave = g_app->octave == 2.0 ? 1.0 : 2.0; if (auto e = g_app->get()) e->setOctave(g_app->octave); }
-void actAuto()   { if (auto e = g_app->get()) { e->releaseManual(); e->setOctave(1.0); } g_app->octave = 1.0; }
-void actResync() { if (auto e = g_app->get()) e->resync(); g_bridge->requestPhaseAlign(); }
-void actPhase()  { g_bridge->config().syncPhase = !g_bridge->config().syncPhase; }
-void actInput()  { g_app->stop(); g_app->useInput = !g_app->useInput; g_app->start(); }
-void actBeats(int n) {
-    g_app->beats = std::max(2, std::min(8, n));
-    if (auto e = g_app->get()) e->setBeatsPerBar(g_app->beats);
-}
-
-// ---------------------------------------------------------------- tata letak (satuan desain)
-const gp::RectF kLcd   (55.f,  55.f, 244.f, 117.f);
-const gp::RectF kBeats (59.f, 177.f, 234.f,  70.f);
-const gp::RectF kBtn[3] = {
-    gp::RectF( 59.f, 255.f,  71.f, 40.f),   // HALF
-    gp::RectF(130.f, 255.f,  92.f, 40.f),   // TAP
-    gp::RectF(222.f, 255.f,  71.f, 40.f),   // DOUBLE
-};
-const wchar_t* kBtnText[3] = { L"HALF", L"TAP", L"DOUBLE" };
-
-int hitButton(int px, int py) {
-    const float x = px / g_scale, y = py / g_scale;
-    for (int i = 0; i < 3; ++i)
-        if (x >= kBtn[i].X && x < kBtn[i].X + kBtn[i].Width && y >= kBtn[i].Y && y < kBtn[i].Y + kBtn[i].Height)
-            return i;
-    return -1;
-}
-
-// ---------------------------------------------------------------- LCD tujuh segmen
-// bit: a=0 atas, b=1 kanan atas, c=2 kanan bawah, d=3 bawah, e=4 kiri bawah, f=5 kiri atas, g=6 tengah
-const unsigned char kDigitMask[10] = {
-    0x3F, 0x06, 0x5B, 0x4F, 0x66, 0x6D, 0x7D, 0x07, 0x7F, 0x6F
+enum Cmd : int {
+    C_TAP = 1, C_RESYNC, C_AUTO, C_HALF, C_DOUBLE, C_PHASE, C_INPUT, C_TOP, C_EXIT, C_EDGE, C_SETTINGS,
+    C_BEATS_BASE = 100, C_COLOR_BASE = 200
 };
 
-void drawSegment(gp::Graphics& g, gp::SolidBrush& br, int seg, float x, float y, float W, float H, float T,
-                 float shear) {
-    const float h = T / 2.f, gap = T * 0.12f;
-    const float yTop = y + h, yMid = y + H / 2.f, yBot = y + H - h, xL = x + h, xR = x + W - h;
-    const float yRef = y + H;  // dasar digit tetap lurus; bagian atas miring ke kanan
-    auto P = [&](float px, float py) { return gp::PointF(px + (yRef - py) * shear, py); };
+const char* kColorNames[sui::kNumColors] = { "Cyan", "Magenta", "Hijau", "Oranye", "Merah", "Putih" };
 
-    gp::PointF pts[6];
-    if (seg == 0 || seg == 6 || seg == 3) {  // horizontal
-        const float yc = seg == 0 ? yTop : seg == 6 ? yMid : yBot;
-        const float x0 = xL + gap, x1 = xR - gap;
-        pts[0] = P(x0, yc);         pts[1] = P(x0 + h, yc - h); pts[2] = P(x1 - h, yc - h);
-        pts[3] = P(x1, yc);         pts[4] = P(x1 - h, yc + h); pts[5] = P(x0 + h, yc + h);
-    } else {                                  // vertikal
-        const float xc = (seg == 1 || seg == 2) ? xR : xL;
-        const bool upper = (seg == 1 || seg == 5);
-        const float y0 = (upper ? yTop : yMid) + gap, y1 = (upper ? yMid : yBot) - gap;
-        pts[0] = P(xc, y0);         pts[1] = P(xc + h, y0 + h); pts[2] = P(xc + h, y1 - h);
-        pts[3] = P(xc, y1);         pts[4] = P(xc - h, y1 - h); pts[5] = P(xc - h, y0 + h);
+// Terapkan pengaturan yang berubah (old = nilai sebelumnya) ke mesin, Link, dan jendela.
+void applySettings(const Settings& old, bool first, bool persist) {
+    Settings& s = g.set;
+    if (first || old.sourceKind != s.sourceKind || old.deviceId != s.deviceId) {
+        g.stopCapture();
+        g.startCapture();
     }
-    g.FillPolygon(&br, pts, 6);
-}
-
-// d: 0..9, atau -1 = kosong, -2 = strip (---)
-void drawDigit(gp::Graphics& g, gp::SolidBrush& br, int d, float x, float y, float W, float H, float T,
-               float shear) {
-    unsigned mask = 0;
-    if (d >= 0 && d <= 9) mask = kDigitMask[d];
-    else if (d == -2) mask = 0x40;
-    for (int s = 0; s < 7; ++s)
-        if (mask & (1u << s)) drawSegment(g, br, s, x, y, W, H, T, shear);
-}
-
-void drawBpm(gp::Graphics& g, const BeatState& s) {
-    gp::SolidBrush br(gp::Color(255, 244, 244, 244));
-    const float shear = 0.09f;
-    const float top = 88.f;
-    const float bigW = 44.f, bigH = 78.f, bigT = 9.5f, pitch = 54.f, x0 = 86.f;
-    const float smW = 22.f, smH = 38.f, smT = 5.f;
-
-    int dig[3] = { -2, -2, -2 };
-    int dec = -2;
-    if (s.locked && s.bpm >= 20.0) {
-        int tenths = int(std::lround(std::min(999.9, s.bpm) * 10.0));
-        const int ints = tenths / 10;
-        dec = tenths % 10;
-        dig[0] = ints >= 100 ? ints / 100 : -1;
-        dig[1] = ints >= 10 ? (ints / 10) % 10 : -1;
-        dig[2] = ints % 10;
+    g.gainLin = float(std::pow(10.0, s.gainDb / 20.0));
+    g.bridge->setEnabled(s.linkEnabled);
+    LinkBridge::Config& c = g.bridge->config();
+    c.syncPhase = s.syncPhase;
+    c.offsetMs = s.offsetMs;
+    c.quantum = double(s.quantum);
+    if (first || old.beats != s.beats) {
+        if (auto e = g.get()) e->setBeatsPerBar(s.beats);
     }
-    for (int i = 0; i < 3; ++i) drawDigit(g, br, dig[i], x0 + pitch * i, top, bigW, bigH, bigT, shear);
-
-    const float dotX = x0 + pitch * 2 + bigW + 6.f;   // titik desimal
-    g.FillRectangle(&br, dotX, top + bigH - 9.f, 9.f, 9.f);
-    drawDigit(g, br, dec, dotX + 14.f, top + bigH - smH, smW, smH, smT, shear);
+    if (g.mainWnd && (first || old.topmost != s.topmost))
+        SetWindowPos(g.mainWnd, s.topmost ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    if (persist && !first) s.save(settingsPath());
 }
 
-void drawBeatDots(gp::Graphics& g, const BeatState& s) {
-    const int n = std::max(2, std::min(8, s.beatsPerBar));
-    const float spacing = 17.7f, cy = kBeats.Y + kBeats.Height / 2.f;
-    const float cx0 = kBeats.X + kBeats.Width / 2.f - spacing * (n - 1) / 2.f;
-    gp::SolidBrush dim(gp::Color(255, 176, 176, 176)), hot(gp::Color(255, 250, 250, 250));
-    for (int i = 0; i < n; ++i) {
-        const float cx = cx0 + spacing * i;
-        const bool on = s.locked && i == s.beatInBar;
-        float r = 1.9f;
-        if (on) r = 4.6f + 1.8f * float(1.0 - std::min(1.0, std::max(0.0, s.beatPhase)));
-        g.FillEllipse(on ? &hot : &dim, cx - r, cy - r, 2 * r, 2 * r);
+template <class F>
+void change(F f) {
+    Settings old = g.set;
+    f(g.set);
+    g.set.clamp();
+    applySettings(old, false, true);
+    if (g.setWnd) InvalidateRect(g.setWnd, nullptr, FALSE);
+}
+
+void refreshDevices() {
+    std::vector<sui::DeviceItem> d;
+    d.push_back({ 0, std::string(), "Audio sistem (default)" });
+    for (const AudioDeviceInfo& x : listAudioDevices(true))
+        d.push_back({ 0, narrow(x.id), "Audio sistem: " + narrow(x.name) });
+    d.push_back({ 1, std::string(), "Input (default)" });
+    for (const AudioDeviceInfo& x : listAudioDevices(false))
+        d.push_back({ 1, narrow(x.id), "Input: " + narrow(x.name) });
+    g.settingsUi->devices = d;
+}
+
+// ---- jendela pengaturan ------------------------------------------------------------------
+LRESULT CALLBACK setProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
+
+void openSettings() {
+    refreshDevices();
+    if (!g.setWnd) {
+        RECT r = { 0, 0, int(sui::kW * g.scale + 0.5f), int(sui::kH * g.scale + 0.5f) };
+        const DWORD style = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+        AdjustWindowRect(&r, style, FALSE);
+        g.setWnd = CreateWindowA("BeatLockSettingsWnd", "BeatLock Link - Pengaturan", style, CW_USEDEFAULT,
+                                 CW_USEDEFAULT, r.right - r.left, r.bottom - r.top, g.mainWnd, nullptr,
+                                 GetModuleHandle(nullptr), nullptr);
     }
+    if (!g.setWnd) return;
+    ShowWindow(g.setWnd, SW_SHOW);
+    SetForegroundWindow(g.setWnd);
+    InvalidateRect(g.setWnd, nullptr, FALSE);
 }
 
-void drawButtons(gp::Graphics& g) {
-    gp::FontFamily fam(L"Segoe UI");
-    gp::Font font(&fam, 11.5f, gp::FontStyleRegular, gp::UnitPixel);
-    gp::StringFormat fmt;
-    fmt.SetAlignment(gp::StringAlignmentCenter);
-    fmt.SetLineAlignment(gp::StringAlignmentCenter);
-
-    const bool flash = GetTickCount() - g_tapFlashAt < 120;
-    for (int i = 0; i < 3; ++i) {
-        int base = 72;
-        if (i == g_hover) base += 9;
-        if (i == g_pressed || (i == 1 && flash)) base -= 12;
-        const bool active = (i == 0 && g_app->octave == 0.5) || (i == 2 && g_app->octave == 2.0);
-        if (active) base += 10;
-        gp::SolidBrush bg(gp::Color(255, base, base, base));
-        g.FillRectangle(&bg, kBtn[i]);
-        gp::SolidBrush edge(gp::Color(255, 90, 90, 90));
-        g.FillRectangle(&edge, kBtn[i].X, kBtn[i].Y, kBtn[i].Width, 1.f);
-
-        const int tc = (i == 1 || active) ? 240 : 140;
-        gp::SolidBrush tx(gp::Color(255, tc, tc, tc));
-        g.DrawString(kBtnText[i], -1, &font, kBtn[i], &fmt, &tx);
-        if (i > 0) {
-            gp::SolidBrush sep(gp::Color(255, 58, 58, 58));
-            g.FillRectangle(&sep, kBtn[i].X, kBtn[i].Y + 1.f, 1.f, kBtn[i].Height - 1.f);
+LRESULT CALLBACK setProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    sui::SettingsUi& ui = *g.settingsUi;
+    auto lx = [&](LPARAM l) { return float(GET_X_LPARAM(l)) / g.scale; };
+    auto ly = [&](LPARAM l) { return float(GET_Y_LPARAM(l)) / g.scale; };
+    switch (msg) {
+        case WM_CREATE:
+            SetTimer(hwnd, 2, 33, nullptr);
+            return 0;
+        case WM_TIMER: {
+            if (!IsWindowVisible(hwnd)) return 0;
+            float peak = g.levelPeak.exchange(0.f);
+            ui.live.level = std::max(peak, ui.live.level - 0.04f);
+            ui.live.peers = g.bridge->peers();
+            ui.live.linkTempo = g.bridge->linkTempo();
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
         }
+        case WM_ERASEBKGND:
+            return 1;
+        case WM_PAINT: {
+            PAINTSTRUCT ps;
+            HDC hdc = BeginPaint(hwnd, &ps);
+            RECT rc;
+            GetClientRect(hwnd, &rc);
+            int w = rc.right - rc.left, h = rc.bottom - rc.top;
+            if (w > 0 && h > 0) {
+                HDC mem = CreateCompatibleDC(hdc);
+                HBITMAP bmp = CreateCompatibleBitmap(hdc, w, h);
+                HGDIOBJ old = SelectObject(mem, bmp);
+                {
+                    Gdiplus::Graphics gr(mem);
+                    GdiCanvas cv(gr);
+                    sui::ScaledCanvas sc(cv, float(w) / sui::kW);
+                    ui.draw(sc);
+                }
+                BitBlt(hdc, 0, 0, w, h, mem, 0, 0, SRCCOPY);
+                SelectObject(mem, old);
+                DeleteObject(bmp);
+                DeleteDC(mem);
+            }
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+        case WM_LBUTTONDOWN: {
+            Settings old = g.set;
+            bool ch = ui.mouseDown(lx(lp), ly(lp));
+            if (ui.dragging()) SetCapture(hwnd);
+            if (ch) applySettings(old, false, !ui.dragging());
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        }
+        case WM_MOUSEMOVE: {
+            Settings old = g.set;
+            bool ch = ui.mouseMove(lx(lp), ly(lp));
+            if (ch) applySettings(old, false, false);  // simpan setelah mouse dilepas
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        }
+        case WM_LBUTTONUP: {
+            bool ended = ui.mouseUp(lx(lp), ly(lp));
+            if (GetCapture() == hwnd) ReleaseCapture();
+            if (ended) g.set.save(settingsPath());
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        }
+        case WM_MOUSEWHEEL: {
+            POINT p = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
+            ScreenToClient(hwnd, &p);
+            ui.wheel(float(p.x) / g.scale, float(p.y) / g.scale, GET_WHEEL_DELTA_WPARAM(wp));
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        }
+        case WM_CLOSE:
+            ShowWindow(hwnd, SW_HIDE);  // jangan hancurkan; buka lagi lewat menu atau tombol S
+            return 0;
+        case WM_DESTROY:
+            KillTimer(hwnd, 2);
+            return 0;
     }
+    return DefWindowProc(hwnd, msg, wp, lp);
 }
 
-void drawStatus(gp::Graphics& g) {
-    gp::FontFamily fam(L"Segoe UI");
-    gp::Font font(&fam, 9.f, gp::FontStyleRegular, gp::UnitPixel);
-    gp::SolidBrush br(gp::Color(255, 96, 96, 96));
-    wchar_t left[64];
-    std::swprintf(left, 64, L"%s  \u00B7  LINK %u", g_app->useInput ? L"MIC" : L"SYS", unsigned(g_bridge->peers()));
-    g.DrawString(left, -1, &font, gp::PointF(kLcd.X + 10.f, kLcd.Y + 7.f), &br);
-    if (g_bridge->config().syncPhase) {
-        gp::StringFormat right;
-        right.SetAlignment(gp::StringAlignmentFar);
-        g.DrawString(g_bridge->phaseAligned() ? L"PHASE \u00B7 SEJAJAR" : L"PHASE", -1, &font,
-                     gp::RectF(kLcd.X, kLcd.Y + 7.f, kLcd.Width - 10.f, 14.f), &right, &br);
-    }
+// ---- jendela utama -----------------------------------------------------------------------
+void applyOctave() {
+    if (auto e = g.get()) e->setOctave(g.octave);
 }
 
-void paintAll(HDC hdc, int w, int h) {
-    HDC mem = CreateCompatibleDC(hdc);
-    HBITMAP bmp = CreateCompatibleBitmap(hdc, w, h);
-    HGDIOBJ old = SelectObject(mem, bmp);
-    {
-        gp::Graphics g(mem);
-        g.SetSmoothingMode(gp::SmoothingModeAntiAlias);
-        g.SetTextRenderingHint(gp::TextRenderingHintAntiAliasGridFit);
-        g.ScaleTransform(g_scale, g_scale);
-
-        BeatState s;
-        if (auto e = g_app->get()) s = e->state();
-
-        // dasar + bevel
-        gp::SolidBrush base(gp::Color(255, 46, 46, 46));
-        g.FillRectangle(&base, -1.f, -1.f, kDesign + 2.f, kDesign + 2.f);
-        const float o = 0.f, O = kDesign, i0 = 48.f, i1 = kDesign - 48.f;
-        gp::SolidBrush top(gp::Color(255, 52, 52, 52)), left(gp::Color(255, 40, 40, 40)),
-                       right(gp::Color(255, 64, 64, 64)), bottom(gp::Color(255, 33, 33, 33));
-        gp::PointF pt[4] = { {o, o}, {O, o}, {i1, i0}, {i0, i0} };            g.FillPolygon(&top, pt, 4);
-        gp::PointF pl[4] = { {o, o}, {i0, i0}, {i0, i1}, {o, O} };            g.FillPolygon(&left, pl, 4);
-        gp::PointF pr[4] = { {O, o}, {O, O}, {i1, i1}, {i1, i0} };            g.FillPolygon(&right, pr, 4);
-        gp::PointF pb[4] = { {o, O}, {i0, i1}, {i1, i1}, {O, O} };            g.FillPolygon(&bottom, pb, 4);
-
-        // layar LCD
-        gp::SolidBrush lcd(gp::Color(255, 28, 28, 28));
-        g.FillRectangle(&lcd, kLcd);
-        if (kShowStatus) drawStatus(g);
-        drawBpm(g, s);
-
-        // panel beat
-        gp::SolidBrush panel(gp::Color(255, 62, 62, 62)), lip(gp::Color(255, 96, 96, 96));
-        g.FillRectangle(&panel, kBeats);
-        g.FillRectangle(&lip, kBeats.X, kBeats.Y, kBeats.Width, 3.f);
-        drawBeatDots(g, s);
-
-        drawButtons(g);
-    }
-    BitBlt(hdc, 0, 0, w, h, mem, 0, 0, SRCCOPY);
-    SelectObject(mem, old);
-    DeleteObject(bmp);
-    DeleteDC(mem);
-}
-
-// ---------------------------------------------------------------- menu klik kanan
-enum { ID_RESYNC = 1, ID_AUTO, ID_PHASE, ID_INPUT, ID_TOP, ID_QUIT, ID_BEATS = 100 };
-
-void showMenu(HWND hwnd, int sx, int sy) {
-    HMENU m = CreatePopupMenu();
-    HMENU beats = CreatePopupMenu();
-    for (int n = 2; n <= 8; ++n) {
-        wchar_t t[16];
-        std::swprintf(t, 16, L"%d beat", n);
-        AppendMenuW(beats, MF_STRING | (g_app->beats == n ? MF_CHECKED : 0), ID_BEATS + n, t);
-    }
-    AppendMenuW(m, MF_STRING, ID_RESYNC, L"Resync bar\tR");
-    AppendMenuW(m, MF_STRING, ID_AUTO, L"Auto (lepas tap, resync, half/double)\tA");
-    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(m, MF_STRING | (g_bridge->config().syncPhase ? MF_CHECKED : 0), ID_PHASE, L"Sinkron fase bar ke Link\tP");
-    AppendMenuW(m, MF_STRING | (g_app->useInput ? MF_CHECKED : 0), ID_INPUT, L"Pakai mic / line in\tI");
-    AppendMenuW(m, MF_POPUP, (UINT_PTR)beats, L"Beat per bar");
-    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
-    const bool topmost = (GetWindowLongW(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
-    AppendMenuW(m, MF_STRING | (topmost ? MF_CHECKED : 0), ID_TOP, L"Selalu di atas");
-    AppendMenuW(m, MF_STRING, ID_QUIT, L"Keluar");
-
-    const int cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, sx, sy, 0, hwnd, nullptr);
-    DestroyMenu(m);  // submenu ikut dihapus
-    switch (cmd) {
-        case ID_RESYNC: actResync(); break;
-        case ID_AUTO:   actAuto(); break;
-        case ID_PHASE:  actPhase(); break;
-        case ID_INPUT:  actInput(); break;
-        case ID_TOP:
-            SetWindowPos(hwnd, topmost ? HWND_NOTOPMOST : HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+void doCommand(HWND hwnd, int id) {
+    auto e = g.get();
+    switch (id) {
+        case C_TAP:
+            if (e) e->tap();
+            g.tapAt = GetTickCount64();
             break;
-        case ID_QUIT:   DestroyWindow(hwnd); break;
+        case C_RESYNC:
+            if (e) e->resync();
+            g.bridge->requestPhaseAlign();
+            break;
+        case C_AUTO:
+            if (e) e->releaseManual();
+            g.octave = 1.0;
+            applyOctave();
+            break;
+        case C_HALF:
+            g.octave = g.octave == 0.5 ? 1.0 : 0.5;
+            applyOctave();
+            break;
+        case C_DOUBLE:
+            g.octave = g.octave == 2.0 ? 1.0 : 2.0;
+            applyOctave();
+            break;
+        case C_PHASE: change([](Settings& s) { s.syncPhase = !s.syncPhase; }); break;
+        case C_INPUT:
+            change([](Settings& s) {
+                s.sourceKind = s.sourceKind == 0 ? 1 : 0;
+                s.deviceId.clear();
+            });
+            break;
+        case C_TOP: change([](Settings& s) { s.topmost = !s.topmost; }); break;
+        case C_EDGE: change([](Settings& s) { s.edgeOn = !s.edgeOn; }); break;
+        case C_SETTINGS: openSettings(); break;
+        case C_EXIT:
+            DestroyWindow(hwnd);
+            return;
         default:
-            if (cmd > ID_BEATS + 1 && cmd <= ID_BEATS + 8) actBeats(cmd - ID_BEATS);
+            if (id >= C_COLOR_BASE && id < C_COLOR_BASE + sui::kNumColors) {
+                const int i = id - C_COLOR_BASE;
+                change([i](Settings& s) { s.edgeColor = sui::kSwatch[i]; s.edgeOn = true; });
+            } else if (id >= C_BEATS_BASE && id <= C_BEATS_BASE + 8) {
+                const int n = id - C_BEATS_BASE;
+                change([n](Settings& s) { s.beats = n; });
+            }
             break;
     }
+    InvalidateRect(hwnd, nullptr, FALSE);
+}
+
+void showMenu(HWND hwnd, int x, int y) {
+    const Settings& st = g.set;
+    HMENU m = CreatePopupMenu();
+    HMENU sub = CreatePopupMenu();
+    for (int n = 2; n <= 8; ++n) {
+        char buf[16];
+        std::snprintf(buf, sizeof buf, "%d beat", n);
+        AppendMenuA(sub, MF_STRING | (st.beats == n ? MF_CHECKED : 0), UINT_PTR(C_BEATS_BASE + n), buf);
+    }
+    HMENU col = CreatePopupMenu();
+    for (int i = 0; i < sui::kNumColors; ++i)
+        AppendMenuA(col, MF_STRING | (st.edgeColor == sui::kSwatch[i] ? MF_CHECKED : 0),
+                    UINT_PTR(C_COLOR_BASE + i), kColorNames[i]);
+    AppendMenuA(m, MF_STRING, C_SETTINGS, "Pengaturan... (S)");
+    AppendMenuA(m, MF_SEPARATOR, 0, nullptr);
+    AppendMenuA(m, MF_STRING | (st.syncPhase ? MF_CHECKED : 0), C_PHASE, "Sinkron fase bar (P)");
+    AppendMenuA(m, MF_STRING, C_RESYNC, "Resync bar sekarang (R)");
+    AppendMenuA(m, MF_STRING, C_AUTO, "Auto, lepas tap dan half/double (A)");
+    AppendMenuA(m, MF_POPUP, UINT_PTR(sub), "Beat per bar");
+    AppendMenuA(m, MF_SEPARATOR, 0, nullptr);
+    AppendMenuA(m, MF_STRING | (st.edgeOn ? MF_CHECKED : 0), C_EDGE, "Bingkai berwarna");
+    AppendMenuA(m, MF_POPUP, UINT_PTR(col), "Warna bingkai");
+    AppendMenuA(m, MF_STRING | (st.sourceKind == 1 ? MF_CHECKED : 0), C_INPUT, "Pakai input mic / line in (I)");
+    AppendMenuA(m, MF_STRING | (st.topmost ? MF_CHECKED : 0), C_TOP, "Selalu di atas");
+    AppendMenuA(m, MF_SEPARATOR, 0, nullptr);
+    AppendMenuA(m, MF_STRING, C_EXIT, "Keluar");
+    POINT pt = { x, y };
+    ClientToScreen(hwnd, &pt);
+    SetForegroundWindow(hwnd);
+    int cmd = int(TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, nullptr));
+    DestroyMenu(m);  // submenu ikut dihapus
+    if (cmd) doCommand(hwnd, cmd);
+}
+
+void updateTitle(HWND hwnd) {
+    char t[200];
+    std::snprintf(t, sizeof t, "BeatLock Link - %zu peer - %s%s%s", g.bridge->peers(),
+                  g.set.sourceKind == 1 ? "input" : "loopback", g.set.syncPhase ? " - phase" : "",
+                  g.set.linkEnabled ? "" : " - Link mati");
+    SetWindowTextA(hwnd, t);
+}
+
+ui::Model makeModel() {
+    const BeatState& s = g.state;
+    ui::Model m;
+    m.locked = s.locked;
+    m.bpm = s.bpm;
+    m.beats = g.set.beats;
+    m.beatInBar = s.beatInBar;
+    m.beatPhase = s.beatPhase;
+    m.halfOn = g.octave == 0.5;
+    m.doubleOn = g.octave == 2.0;
+    m.tapOn = s.manualTempo;
+    m.edgeOn = g.set.edgeOn;
+    m.edgeColor = g.set.edgeColor;
+    m.hover = g.hover;
+    m.pressed = g.pressed;
+    ULONGLONG dt = GetTickCount64() - g.tapAt;
+    m.tapFlash = (g.tapAt && dt < 180) ? 1.f - float(dt) / 180.f : 0.f;
+    return m;
 }
 
 LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
         case WM_CREATE:
-            SetTimer(hwnd, kTimerId, 16, nullptr);
+            SetTimer(hwnd, 1, 16, nullptr);
             return 0;
 
         case WM_TIMER: {
             BeatState s;
-            if (auto e = g_app->get()) s = e->state();
-            g_bridge->update(s);
+            if (auto e = g.get()) s = e->state();
+            g.state = s;
+            g.bridge->update(s);
+            ULONGLONG now = GetTickCount64();
+            if (now - g.lastTitle > 500) {
+                g.lastTitle = now;
+                updateTitle(hwnd);
+            }
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
         }
@@ -362,138 +488,178 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             HDC hdc = BeginPaint(hwnd, &ps);
             RECT rc;
             GetClientRect(hwnd, &rc);
-            paintAll(hdc, rc.right, rc.bottom);
+            int w = rc.right - rc.left, h = rc.bottom - rc.top;
+            if (w > 0 && h > 0) {
+                HDC mem = CreateCompatibleDC(hdc);
+                HBITMAP bmp = CreateCompatibleBitmap(hdc, w, h);
+                HGDIOBJ old = SelectObject(mem, bmp);
+                {
+                    Gdiplus::Graphics gr(mem);
+                    Gdiplus::SolidBrush bg(Gdiplus::Color(255, 24, 24, 24));
+                    gr.FillRectangle(&bg, 0, 0, w, h);
+                    GdiCanvas cv(gr);
+                    ui::draw(cv, makeModel(), float(w), float(h));
+                }
+                BitBlt(hdc, 0, 0, w, h, mem, 0, 0, SRCCOPY);
+                SelectObject(mem, old);
+                DeleteObject(bmp);
+                DeleteDC(mem);
+            }
             EndPaint(hwnd, &ps);
             return 0;
         }
 
         case WM_MOUSEMOVE: {
-            if (!g_tracking) {
+            RECT rc;
+            GetClientRect(hwnd, &rc);
+            auto l = ui::layoutFor(float(rc.right), float(rc.bottom));
+            g.hover = ui::hitTest(l, float(GET_X_LPARAM(lp)), float(GET_Y_LPARAM(lp)));
+            if (!g.tracking) {
                 TRACKMOUSEEVENT t = { sizeof t, TME_LEAVE, hwnd, 0 };
                 TrackMouseEvent(&t);
-                g_tracking = true;
+                g.tracking = true;
             }
-            g_hover = hitButton(int(short(LOWORD(lp))), int(short(HIWORD(lp))));
             return 0;
         }
         case WM_MOUSELEAVE:
-            g_tracking = false;
-            g_hover = -1;
+            g.tracking = false;
+            g.hover = ui::HitNone;
             return 0;
 
-        case WM_LBUTTONDOWN:
-            g_pressed = hitButton(int(short(LOWORD(lp))), int(short(HIWORD(lp))));
-            if (g_pressed >= 0) SetCapture(hwnd);
+        case WM_LBUTTONDOWN: {
+            RECT rc;
+            GetClientRect(hwnd, &rc);
+            auto l = ui::layoutFor(float(rc.right), float(rc.bottom));
+            g.pressed = ui::hitTest(l, float(GET_X_LPARAM(lp)), float(GET_Y_LPARAM(lp)));
+            if (g.pressed != ui::HitNone) SetCapture(hwnd);
+            if (g.pressed == ui::HitTap) doCommand(hwnd, C_TAP);  // tap langsung saat ditekan
             return 0;
-
+        }
         case WM_LBUTTONUP: {
-            const int hit = hitButton(int(short(LOWORD(lp))), int(short(HIWORD(lp))));
-            const int was = g_pressed;
-            g_pressed = -1;
+            RECT rc;
+            GetClientRect(hwnd, &rc);
+            auto l = ui::layoutFor(float(rc.right), float(rc.bottom));
+            int up = ui::hitTest(l, float(GET_X_LPARAM(lp)), float(GET_Y_LPARAM(lp)));
+            int was = g.pressed;
+            g.pressed = ui::HitNone;
             if (GetCapture() == hwnd) ReleaseCapture();
-            if (was >= 0 && hit == was) {
-                if (was == 0) actHalf();
-                else if (was == 1) actTap();
-                else actDouble();
+            if (was == up) {
+                if (was == ui::HitHalf) doCommand(hwnd, C_HALF);
+                else if (was == ui::HitDouble) doCommand(hwnd, C_DOUBLE);
             }
             return 0;
         }
 
-        case WM_RBUTTONUP: {
-            POINT p = { int(short(LOWORD(lp))), int(short(HIWORD(lp))) };
-            ClientToScreen(hwnd, &p);
-            showMenu(hwnd, p.x, p.y);
+        case WM_RBUTTONUP:
+            showMenu(hwnd, GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
             return 0;
-        }
 
-        case WM_KEYDOWN:
+        case WM_KEYDOWN: {
             if (lp & (1 << 30)) return 0;  // abaikan auto-repeat
             switch (wp) {
-                case 'T': case VK_SPACE: actTap(); break;
-                case 'H': actHalf(); break;
-                case 'D': actDouble(); break;
-                case 'A': actAuto(); break;
-                case 'R': actResync(); break;
-                case 'P': actPhase(); break;
-                case 'I': actInput(); break;
-                case VK_ADD: case VK_OEM_PLUS:  actBeats(g_app->beats + 1); break;
-                case VK_SUBTRACT: case VK_OEM_MINUS: actBeats(g_app->beats - 1); break;
+                case 'T': doCommand(hwnd, C_TAP); break;
+                case 'R': doCommand(hwnd, C_RESYNC); break;
+                case 'A': doCommand(hwnd, C_AUTO); break;
+                case 'H': doCommand(hwnd, C_HALF); break;
+                case 'D': doCommand(hwnd, C_DOUBLE); break;
+                case 'P': doCommand(hwnd, C_PHASE); break;
+                case 'I': doCommand(hwnd, C_INPUT); break;
+                case 'S': doCommand(hwnd, C_SETTINGS); break;
+                case VK_ADD: case VK_OEM_PLUS:
+                    doCommand(hwnd, C_BEATS_BASE + std::min(8, g.set.beats + 1)); break;
+                case VK_SUBTRACT: case VK_OEM_MINUS:
+                    doCommand(hwnd, C_BEATS_BASE + std::max(2, g.set.beats - 1)); break;
                 default: break;
             }
             return 0;
+        }
 
         case WM_DESTROY:
-            KillTimer(hwnd, kTimerId);
+            KillTimer(hwnd, 1);
+            if (g.setWnd) DestroyWindow(g.setWnd);
+            g.setWnd = nullptr;
             PostQuitMessage(0);
             return 0;
     }
-    return DefWindowProcW(hwnd, msg, wp, lp);
+    return DefWindowProc(hwnd, msg, wp, lp);
 }
 
 }  // namespace
 
-int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR, int show) {
-    SetProcessDPIAware();
+int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int nShow) {
+    SetProcessDPIAware();  // tajam di layar dengan skala tampilan > 100%
+    {
+        HDC dc = GetDC(nullptr);
+        g.scale = float(GetDeviceCaps(dc, LOGPIXELSX)) / 96.f;
+        ReleaseDC(nullptr, dc);
+        if (g.scale < 1.f) g.scale = 1.f;
+    }
 
-    App app;
-    LinkBridge bridge(120.0);
-    g_app = &app;
-    g_bridge = &bridge;
+    g.bridge.reset(new LinkBridge(120.0));
+    g.settingsUi.reset(new sui::SettingsUi(&g.set));
+    g.set.load(settingsPath());
 
     for (int i = 1; i < __argc; ++i) {
         std::string a = __argv[i];
         auto next = [&](double def) { return i + 1 < __argc ? std::atof(__argv[++i]) : def; };
-        if (a == "--input") app.useInput = true;
-        else if (a == "--phase") bridge.config().syncPhase = true;
-        else if (a == "--beats") app.beats = std::max(2, std::min(8, int(next(4))));
-        else if (a == "--quantum") bridge.config().quantum = next(0);
-        else if (a == "--offset") bridge.config().offsetMs = next(0);
-    }
-
-    gp::GdiplusStartupInput gin;
-    ULONG_PTR gtoken = 0;
-    gp::GdiplusStartup(&gtoken, &gin, nullptr);
-
-    HDC screen = GetDC(nullptr);
-    g_scale = std::max(1.f, GetDeviceCaps(screen, LOGPIXELSX) / 96.f);
-    ReleaseDC(nullptr, screen);
-
-    WNDCLASSW wc = {};
-    wc.lpfnWndProc = wndProc;
-    wc.hInstance = inst;
-    wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
-    wc.lpszClassName = L"BeatLockLinkWnd";
-    RegisterClassW(&wc);
-
-    const DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-    const int side = int(std::lround(kDesign * g_scale));
-    RECT rc = { 0, 0, side, side };
-    AdjustWindowRectEx(&rc, style, FALSE, 0);
-    HWND hwnd = CreateWindowExW(0, wc.lpszClassName, L"BeatLock", style, CW_USEDEFAULT, CW_USEDEFAULT,
-                                rc.right - rc.left, rc.bottom - rc.top, nullptr, nullptr, inst, nullptr);
-    if (!hwnd) return 1;
-
-    // title bar gelap (Windows 10 20H1+ / 11); diabaikan bila tidak tersedia
-    if (HMODULE dwm = LoadLibraryW(L"dwmapi.dll")) {
-        using SetAttr = HRESULT(WINAPI*)(HWND, DWORD, LPCVOID, DWORD);
-        if (auto fn = reinterpret_cast<SetAttr>(GetProcAddress(dwm, "DwmSetWindowAttribute"))) {
-            BOOL on = TRUE;
-            fn(hwnd, 20 /*DWMWA_USE_IMMERSIVE_DARK_MODE*/, &on, sizeof on);
+        if (a == "--input") { g.set.sourceKind = 1; g.set.deviceId.clear(); }
+        else if (a == "--phase") g.set.syncPhase = true;
+        else if (a == "--beats") g.set.beats = int(next(4));
+        else if (a == "--quantum") g.set.quantum = int(next(0));
+        else if (a == "--offset") g.set.offsetMs = next(0);
+        else if (a == "--color" && i + 1 < __argc) g.set.edgeColor = uint32_t(std::strtoul(__argv[++i], nullptr, 16) & 0xFFFFFF);
+        else if (a == "--noedge") g.set.edgeOn = false;
+        else if (a == "--help" || a == "-h" || a == "/?") {
+            MessageBoxA(nullptr,
+                        "BeatLockLink.exe [--input] [--phase] [--beats N] [--quantum N] [--offset MS] "
+                        "[--color HEX] [--noedge]\n\n"
+                        "Klik kanan atau tombol S membuka Pengaturan. Tombol: T tap, R resync, A auto, "
+                        "H half, D double, P phase, I input, + / - beat per bar.",
+                        "BeatLock Link", MB_OK);
+            return 0;
         }
-        FreeLibrary(dwm);
+    }
+    g.set.clamp();
+
+    Gdiplus::GdiplusStartupInput gsi;
+    ULONG_PTR gdiToken = 0;
+    Gdiplus::GdiplusStartup(&gdiToken, &gsi, nullptr);
+
+    WNDCLASSA wc = {};
+    wc.lpfnWndProc = wndProc;
+    wc.hInstance = hInst;
+    wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
+    wc.hIcon = LoadIcon(nullptr, IDI_APPLICATION);
+    wc.lpszClassName = "BeatLockLinkWnd";
+    RegisterClassA(&wc);
+
+    WNDCLASSA sw = {};
+    sw.lpfnWndProc = setProc;
+    sw.hInstance = hInst;
+    sw.hCursor = LoadCursor(nullptr, IDC_ARROW);
+    sw.hIcon = LoadIcon(nullptr, IDI_APPLICATION);
+    sw.lpszClassName = "BeatLockSettingsWnd";
+    RegisterClassA(&sw);
+
+    const int sz = int(360.f * g.scale + 0.5f);
+    RECT r = { 0, 0, sz, sz };
+    AdjustWindowRect(&r, WS_OVERLAPPEDWINDOW, FALSE);
+    g.mainWnd = CreateWindowA("BeatLockLinkWnd", "BeatLock Link", WS_OVERLAPPEDWINDOW, CW_USEDEFAULT,
+                              CW_USEDEFAULT, r.right - r.left, r.bottom - r.top, nullptr, nullptr, hInst, nullptr);
+    if (!g.mainWnd) return 1;
+
+    applySettings(Settings(), true, false);  // mulai tangkap audio dan terapkan pengaturan awal
+    ShowWindow(g.mainWnd, nShow);
+    UpdateWindow(g.mainWnd);
+
+    MSG msg;
+    while (GetMessage(&msg, nullptr, 0, 0) > 0) {
+        TranslateMessage(&msg);
+        DispatchMessage(&msg);
     }
 
-    app.start();
-    ShowWindow(hwnd, show);
-    UpdateWindow(hwnd);
-
-    MSG m;
-    while (GetMessageW(&m, nullptr, 0, 0) > 0) {
-        TranslateMessage(&m);
-        DispatchMessageW(&m);
-    }
-
-    app.stop();
-    gp::GdiplusShutdown(gtoken);
+    g.stopCapture();
+    g.bridge.reset();  // keluar dari sesi Link dengan rapi
+    Gdiplus::GdiplusShutdown(gdiToken);
     return 0;
 }

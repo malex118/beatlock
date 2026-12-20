@@ -97,25 +97,42 @@ Latensi capture WASAPI tidak dikompensasi; kalau kedipan terasa terlambat, geser
 
 ## BeatLockLink.exe (Ableton Link)
 
-Aplikasi Windows dengan jendela kecil gaya panel tempo: angka BPM tujuh segmen, kotak beat
-(titik yang menyala = beat ke berapa dalam bar), dan tombol **HALF / TAP / DOUBLE**. Mendengarkan
-audio (audio sistem atau input), memakai engine yang sama, lalu mengirim tempo, dan bila diminta
-fase bar, ke sesi **Ableton Link**. Resolume yang Link-nya aktif ikut tempo itu. Tidak perlu OSC.
+Aplikasi jendela Windows terpisah (layar BPM tujuh segmen, titik beat, tombol HALF / TAP / DOUBLE). Mendengarkan audio (audio sistem atau input), memakai engine
+yang sama, lalu mengirim tempo, dan bila diminta fase bar, ke sesi **Ableton Link**. Resolume
+yang Link-nya aktif ikut tempo itu. Tidak perlu OSC, tidak ada tebakan skala nilai.
 
 ```
 BeatLockLink.exe                 tempo saja, audio sistem
 BeatLockLink.exe --phase         tempo + downbeat audio = beat 1 di Link
 BeatLockLink.exe --input         pakai mic / line in
 BeatLockLink.exe --offset 40     majukan Link 40 ms (kompensasi latensi)
+BeatLockLink.exe --color FF3DCB  warna tepian (default cyan); --noedge mematikannya
 ```
 
-Mouse: klik HALF / TAP / DOUBLE. Klik kanan membuka menu (Resync bar, Auto, Sinkron fase,
-Mic / line in, Beat per bar, Selalu di atas, Keluar).
-Keyboard: T atau Spasi tap, H half, D double, A auto, R resync bar, P phase on/off,
-I ganti input/loopback, + dan - beat per bar.
+### Pengaturan
 
-Baris status redup di atas angka (SYS/MIC, jumlah peer Link, PHASE) bisa dimatikan lewat
-`kShowStatus` di `BeatLockLink.cpp`.
+Klik kanan lalu **Pengaturan...** (atau tekan **S**). Halamannya:
+
+- **Audio**: pilih sumber (audio sistem atau input) dan perangkat tertentu dari daftar, meter level,
+  dan gain input -20 sampai +30 dB. Audio sistem menangkap apa pun yang diputar komputer (layer
+  Resolume, media player). Input memakai mic atau line in.
+- **Link**: Ableton Link aktif/mati, jumlah peer dan tempo Link, sinkron fase bar, offset latensi
+  (-200 sampai +200 ms), quantum (Auto = sama dengan beat per bar).
+- **Tampilan**: beat per bar, bingkai berwarna on/off, warna bingkai, selalu di atas.
+
+Pengaturan tersimpan otomatis di `%APPDATA%\BeatLock\settings.ini`. Opsi baris perintah menimpa
+pengaturan tersimpan hanya untuk sesi itu. Jika perangkat yang dipilih tidak ada lagi, aplikasi
+memakai perangkat default.
+
+Empat blok bingkai miring (atas, kanan, bawah, kiri) menyala bergantian, satu blok penuh per
+beat: dengan 4 beat, beat 1 = atas, 2 = kanan, 3 = bawah, 4 = kiri. Blok aktif berkedip lalu
+meredup, dan downbeat paling terang. Jumlah beat lain membagi bar rata ke empat blok.
+Warna dan on/off ada di menu klik kanan.
+
+Klik HALF / TAP / DOUBLE di jendela. Klik kanan membuka menu (phase, resync, auto, beat per bar,
+input, selalu di atas). Tombol keyboard: T tap, R resync bar, A auto, H half, D double,
+P phase on/off, I ganti input/loopback, + dan - beat per bar. Jumlah peer Link dan sumber audio
+tampil di judul jendela.
 
 Di Resolume aktifkan Ableton Link di panel tempo. Windows Firewall akan bertanya saat pertama
 dijalankan; izinkan jaringan privat supaya Link bisa menemukan peer.
@@ -128,8 +145,9 @@ Build: `git clone --recursive https://github.com/Ableton/link`, lalu
 `cmake -S . -B build -DBEATLOCK_LINK_DIR=C:/path/ke/link` dan build target `BeatLockLink`.
 Workflow GitHub Actions sudah melakukannya dan mengunggah artifact `BeatLockLink-exe`.
 
-Status: logika `LinkBridge.h` diuji dengan Link asli (tests/test_link.cpp). `BeatLockLink.cpp`
-(audio WASAPI dan jendela GDI+) belum pernah dikompilasi atau dijalankan di Windows.
+Status: logika `LinkBridge.h` diuji dengan Link asli (tests/test_link.cpp), tata letak dan hit-test
+tombol diuji di `tests/test_ui.cpp` (menulis pratinjau SVG). `BeatLockLink.cpp` sudah berhasil
+dikompilasi dengan mingw, tetapi audio WASAPI dan jendelanya belum pernah dijalankan di Windows.
 
 Lisensi: Ableton Link SDK berlisensi GPL v2+ (atau lisensi komersial dari Ableton). EXE yang
 dibagikan ke orang lain harus mematuhi syarat itu.
