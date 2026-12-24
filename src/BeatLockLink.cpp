@@ -58,8 +58,43 @@ using namespace pulse;
 namespace {
 
 // ---- canvas GDI+ -------------------------------------------------------------------------
-Gdiplus::Color gc(ui::Color c) {
-    return Gdiplus::Color(255, BYTE((c >> 16) & 255), BYTE((c >> 8) & 255), BYTE(c & 255));
+Gdiplus::Color gc(ui::Color c, uint8_t a = 255) {
+    return Gdiplus::Color(a, BYTE((c >> 16) & 255), BYTE((c >> 8) & 255), BYTE(c & 255));
+}
+
+void addRoundRectPath(Gdiplus::GraphicsPath& path, float x, float y, float w, float h, float r) {
+    r = std::max(0.f, std::min(r, std::min(w, h) * 0.5f));
+    if (r <= 0.5f) {
+        path.AddRectangle(Gdiplus::RectF(x, y, w, h));
+        return;
+    }
+    float d = r * 2.f;
+    path.AddArc(x, y, d, d, 180.f, 90.f);
+    path.AddArc(x + w - d, y, d, d, 270.f, 90.f);
+    path.AddArc(x + w - d, y + h - d, d, d, 0.f, 90.f);
+    path.AddArc(x, y + h - d, d, d, 90.f, 90.f);
+    path.CloseFigure();
+}
+
+// Aktifkan titlebar gelap Windows 10/11 secara dinamis tanpa ketergantungan link dwmapi.lib.
+void enableDarkTitleBar(HWND hwnd) {
+    if (!hwnd) return;
+    HMODULE dwm = LoadLibraryA("dwmapi.dll");
+    if (!dwm) return;
+    typedef HRESULT(WINAPI* FnDwmSetWindowAttribute)(HWND, DWORD, LPCVOID, DWORD);
+    auto fn = reinterpret_cast<FnDwmSetWindowAttribute>(GetProcAddress(dwm, "DwmSetWindowAttribute"));
+    if (fn) {
+        BOOL dark = TRUE;
+        fn(hwnd, 20, &dark, sizeof(dark));  // DWMWA_USE_IMMERSIVE_DARK_MODE (Win11 / Win10 2004+)
+        fn(hwnd, 19, &dark, sizeof(dark));  // fallback Win10 1809-1909
+        COLORREF caption = RGB(11, 13, 17); // #0B0D11 senada bingkai luar
+        COLORREF border  = RGB(35, 40, 54);
+        COLORREF text    = RGB(241, 245, 249);
+        fn(hwnd, 35, &caption, sizeof(caption));  // DWMWA_CAPTION_COLOR (Win11)
+        fn(hwnd, 34, &border, sizeof(border));    // DWMWA_BORDER_COLOR (Win11)
+        fn(hwnd, 36, &text, sizeof(text));        // DWMWA_TEXT_COLOR (Win11)
+    }
+    FreeLibrary(dwm);
 }
 
 class GdiCanvas : public ui::Canvas {
@@ -69,15 +104,63 @@ public:
         g_.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHalf);
         g_.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAliasGridFit);
     }
-    void fillPoly(const ui::Pt* p, int n, ui::Color c) override {
-        Gdiplus::SolidBrush b(gc(c));
+    void fillPoly(const ui::Pt* p, int n, ui::Color c) override { fillPolyAlpha(p, n, c, 255); }
+    void fillPolyAlpha(const ui::Pt* p, int n, ui::Color c, uint8_t alpha) override {
+        if (n <= 0 || alpha == 0) return;
+        Gdiplus::SolidBrush b(gc(c, alpha));
         std::vector<Gdiplus::PointF> v(static_cast<size_t>(n));
         for (int i = 0; i < n; ++i) v[size_t(i)] = Gdiplus::PointF(p[i].x, p[i].y);
         g_.FillPolygon(&b, v.data(), n);
     }
-    void fillCircle(float cx, float cy, float r, ui::Color c) override {
-        Gdiplus::SolidBrush b(gc(c));
-        g_.FillEllipse(&b, cx - r, cy - r, 2 * r, 2 * r);
+    void fillCircle(float cx, float cy, float r, ui::Color c) override { fillCircleAlpha(cx, cy, r, c, 255); }
+    void fillCircleAlpha(float cx, float cy, float r, ui::Color c, uint8_t alpha) override {
+        if (r <= 0.f || alpha == 0) return;
+        Gdiplus::SolidBrush b(gc(c, alpha));
+        g_.FillEllipse(&b, cx - r, cy - r, 2.f * r, 2.f * r);
+    }
+    void fillRoundRect(float x, float y, float w, float h, float r, ui::Color c, uint8_t alpha = 255) override {
+        if (w <= 0.5f || h <= 0.5f || alpha == 0) return;
+        Gdiplus::SolidBrush b(gc(c, alpha));
+        if (r <= 0.5f) {
+            g_.FillRectangle(&b, x, y, w, h);
+            return;
+        }
+        Gdiplus::GraphicsPath path;
+        addRoundRectPath(path, x, y, w, h, r);
+        g_.FillPath(&b, &path);
+    }
+    void strokeRoundRect(float x, float y, float w, float h, float r, float strokeW, ui::Color c,
+                         uint8_t alpha = 255) override {
+        if (w <= 0.5f || h <= 0.5f || alpha == 0 || strokeW <= 0.f) return;
+        Gdiplus::Pen pen(gc(c, alpha), strokeW);
+        if (r <= 0.5f) {
+            g_.DrawRectangle(&pen, x, y, w, h);
+            return;
+        }
+        Gdiplus::GraphicsPath path;
+        addRoundRectPath(path, x, y, w, h, r);
+        g_.DrawPath(&pen, &path);
+    }
+    void fillLinearGrad(float x, float y, float w, float h, float r,
+                        ui::Color topC, uint8_t topA, ui::Color botC, uint8_t botA) override {
+        if (w <= 0.5f || h <= 0.5f) return;
+        Gdiplus::LinearGradientBrush br(Gdiplus::PointF(x, y), Gdiplus::PointF(x, y + h),
+                                        gc(topC, topA), gc(botC, botA));
+        br.SetWrapMode(Gdiplus::WrapModeTileFlipXY);
+        if (r <= 0.5f) {
+            g_.FillRectangle(&br, x, y, w, h);
+            return;
+        }
+        Gdiplus::GraphicsPath path;
+        addRoundRectPath(path, x, y, w, h, r);
+        g_.FillPath(&br, &path);
+    }
+    void drawLine(float x0, float y0, float x1, float y1, float strokeW, ui::Color c, uint8_t alpha = 255) override {
+        if (alpha == 0 || strokeW <= 0.f) return;
+        Gdiplus::Pen pen(gc(c, alpha), strokeW);
+        pen.SetStartCap(Gdiplus::LineCapRound);
+        pen.SetEndCap(Gdiplus::LineCapRound);
+        g_.DrawLine(&pen, x0, y0, x1, y1);
     }
     void textAligned(const char* s, float x, float y, float w, float h, float px, ui::Color c, bool bold,
                      int align) override {
@@ -198,7 +281,7 @@ enum Cmd : int {
     C_BEATS_BASE = 100, C_COLOR_BASE = 200
 };
 
-constexpr float kMiniSize = 200.f;  // sisi jendela utama (piksel logis, sebelum skala DPI)
+constexpr float kMiniSize = 248.f;  // sisi jendela utama (piksel logis, sebelum skala DPI)
 
 const char* kColorNames[sui::kNumColors] = { "Cyan", "Magenta", "Hijau", "Oranye", "Merah", "Putih" };
 
@@ -256,6 +339,7 @@ void openSettings() {
         g.setWnd = CreateWindowA("BeatLockSettingsWnd", "BeatLock Link - Pengaturan", style, CW_USEDEFAULT,
                                  CW_USEDEFAULT, r.right - r.left, r.bottom - r.top, g.mainWnd, nullptr,
                                  GetModuleHandle(nullptr), nullptr);
+        enableDarkTitleBar(g.setWnd);
     }
     if (!g.setWnd) return;
     ShowWindow(g.setWnd, SW_SHOW);
@@ -455,6 +539,9 @@ ui::Model makeModel() {
     m.tapOn = s.manualTempo;
     m.edgeOn = g.set.edgeOn;
     m.edgeColor = g.set.edgeColor;
+    m.linkEnabled = g.set.linkEnabled;
+    m.linkPeers = int(g.bridge->peers());
+    m.phaseSync = g.set.syncPhase;
     m.hover = g.hover;
     m.pressed = g.pressed;
     ULONGLONG dt = GetTickCount64() - g.tapAt;
@@ -497,7 +584,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 HGDIOBJ old = SelectObject(mem, bmp);
                 {
                     Gdiplus::Graphics gr(mem);
-                    Gdiplus::SolidBrush bg(Gdiplus::Color(255, 24, 24, 24));
+                    Gdiplus::SolidBrush bg(Gdiplus::Color(255, 11, 13, 17));
                     gr.FillRectangle(&bg, 0, 0, w, h);
                     GdiCanvas cv(gr);
                     ui::draw(cv, makeModel(), float(w), float(h));
@@ -537,6 +624,13 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (g.pressed == ui::HitTap) doCommand(hwnd, C_TAP);  // tap langsung saat ditekan
             return 0;
         }
+        case WM_SETCURSOR:
+            if (LOWORD(lp) == HTCLIENT) {
+                SetCursor(LoadCursor(nullptr, g.hover != ui::HitNone ? IDC_HAND : IDC_ARROW));
+                return TRUE;
+            }
+            break;
+
         case WM_LBUTTONUP: {
             RECT rc;
             GetClientRect(hwnd, &rc);
@@ -548,6 +642,7 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (was == up) {
                 if (was == ui::HitHalf) doCommand(hwnd, C_HALF);
                 else if (was == ui::HitDouble) doCommand(hwnd, C_DOUBLE);
+                else if (was == ui::HitSettings) doCommand(hwnd, C_SETTINGS);
             }
             return 0;
         }
@@ -651,6 +746,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE, LPSTR, int nShow) {
     g.mainWnd = CreateWindowA("BeatLockLinkWnd", "BeatLock", mainStyle, CW_USEDEFAULT,
                               CW_USEDEFAULT, r.right - r.left, r.bottom - r.top, nullptr, nullptr, hInst, nullptr);
     if (!g.mainWnd) return 1;
+    enableDarkTitleBar(g.mainWnd);
 
     applySettings(Settings(), true, false);  // mulai tangkap audio dan terapkan pengaturan awal
     ShowWindow(g.mainWnd, nShow);
